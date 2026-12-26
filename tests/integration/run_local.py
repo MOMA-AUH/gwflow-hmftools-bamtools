@@ -1,6 +1,7 @@
 """Exercise the same workflow a user runs, against a fresh Conda installation."""
 
 import argparse
+import csv
 import hashlib
 import json
 import os
@@ -17,7 +18,13 @@ from gwf.backends.local import get_socket_path
 
 ROOT = Path(__file__).resolve().parents[2]
 GWFLOW = Path(sys.prefix, "bin", "gwflow")
-TASK = "summary__example"
+
+
+def container(work, image, *args):
+    return subprocess.check_output([
+        "apptainer", "exec", "--cleanenv", "--bind", f"{work}:/fixture", "--pwd", "/fixture",
+        str(image), "micromamba", "run", "-p", "/opt/conda/envs/runtime", *args,
+    ], text=True)
 
 
 def gwflow(*args):
@@ -25,33 +32,52 @@ def gwflow(*args):
                           stdout=subprocess.PIPE if "--json" in args else None)
 
 
-def status():
-    row, = json.loads(gwflow("status", TASK, "--json").stdout)["tasks"]
-    return row
+def check(work):
+    folder = work / "results" / "tumor"
+
+    def path(metric):
+        return folder / f"Case-T.bam_metric.{metric}.tsv"
+
+    def rows(metric):
+        with path(metric).open() as stream:
+            return list(csv.DictReader(stream, delimiter="\t"))
+
+    summary, = rows("summary")
+    assert summary["TotalReads"] == "240"
+    assert rows("frag_length") == [{"FragmentLength": "350", "Count": "120"}]
+    assert path("flag_counts").read_text().startswith("240 + 0 in total")
+    assert sum(int(r["Count"]) for r in rows("coverage")) == int(summary["TotalRegionBases"])
+    assert sum(int(r["TotalReads"]) for r in rows("partition_stats") if r["Chromosome"] == "chr21") == 240
+    gene, = rows("gene_coverage")
+    exon, = rows("exon_coverage")
+    for record in (gene, exon):
+        assert (record["GeneName"], record["Chromosome"]) == ("TEST21", "chr21")
+    assert int(exon["MedianDepth"]) > 0
 
 
 def exercise(work):
-    def run(expected):
-        gwflow("run", TASK)
-        gwflow("wait", TASK, "--interval", "1", "--timeout", "600")
-        assert (work / "results/summary/count.txt").read_text() == f"{expected}\n"
-        row = status()
+    def run():
+        gwflow("run")
+        gwflow("wait", "--interval", "1", "--timeout", "600")
+        check(work)
+        row, = json.loads(gwflow("status", "bamtools__tumor", "--json").stdout)["tasks"]
         assert row["next_action"] == "reuse" and row["attempt_id"], row
         return row["attempt_id"]
 
-    first = run(2)
-    gwflow("clean", TASK, "--delete")
-    assert status()["next_action"] == "reuse"
-    assert run(2) == first
-    (work / "profile.toml").write_text("[count]\nminimum_length = 2\n")
-    assert status()["next_action"] == "run"
-    second = run(1)
-    assert first != second
-    return {"initial_attempt": first, "changed_attempt": second}
+    first = run()
+    gwflow("clean", "bamtools__tumor", "--delete")
+    check(work)
+    assert run() == first
+    profile = work / "profile.toml"
+    profile.write_text(profile.read_text().replace("cores = 1", "cores = 2"))
+    changed = run()
+    assert first != changed
+    return {"initial_attempt": first, "changed_attempt": changed}
 
 
 def setup(work, image):
-    for name in ("workflow.py", "profile.toml", "lines.txt"):
+    container(work, image, "python", "-Ic", (ROOT / "example/prepare.py").read_text())
+    for name in ("workflow.py", "profile.toml"):
         shutil.copy(ROOT / "example" / name, work)
     package = files("gwflow_hmftools_bamtools")
     assert Path(package).resolve().is_relative_to(Path(sys.prefix).resolve())
@@ -63,6 +89,7 @@ def setup(work, image):
     return {
         "gwflow": version("gwflow"),
         "package": version("gwflow-hmftools-bamtools"),
+        "genomics": version("gwflow-genomics"),
         "sif_sha256": sha,
         "image_registry_ref": manifest.get("runtime", {}).get("registry_ref"),
     }

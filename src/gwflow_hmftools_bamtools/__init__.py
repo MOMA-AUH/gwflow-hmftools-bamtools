@@ -1,6 +1,8 @@
-from .inputs import TextInput
-from .parameters import CountParameters
-from .resources import Resources
-from .task import count_lines
+"""One BAMTOOLS Task per indexed alignment."""
 
-__all__ = ["TextInput", "CountParameters", "Resources", "count_lines"]
+from gwflow_genomics import BamSample
+
+from .inputs import BamToolsReference
+from .task import bamtools
+
+__all__ = ["BamSample", "BamToolsReference", "bamtools"]
